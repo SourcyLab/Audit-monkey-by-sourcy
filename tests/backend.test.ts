@@ -89,6 +89,7 @@ beforeAll(async () => {
     "0005_learning.sql",
     "0006_billing_sources.sql",
     "0007_review_memory.sql",
+    "0008_auth_start_ip.sql",
   ])
     await db.exec(await readFile("backend/migrations/" + name, "utf8"));
 });
@@ -207,6 +208,33 @@ it("rejects cross-origin writes and code brute force", async () => {
       })
     ).status,
   ).toBe(401);
+});
+it("limits auth starts per IP across different emails", async () => {
+  const db = await mf.getD1Database("DB");
+  const countChallenges = () =>
+    db.prepare("SELECT COUNT(*) AS n FROM challenges").first<number>("n");
+  const initialCount = (await countChallenges()) ?? 0;
+  const start = (email: string, ip: string) =>
+    req("/api/auth/start", "POST", registration(email), "", {
+      "CF-Connecting-IP": ip,
+    });
+
+  for (let i = 0; i < 10; i++) {
+    const response = await start(`ip-limit-${i}@example.test`, "192.0.2.1");
+    expect(response.status).toBe(202);
+  }
+  expect(await countChallenges()).toBe(initialCount + 10);
+
+  const email = "ip-limit-10@example.test";
+  const rejected = await start(email, "192.0.2.1");
+  expect(rejected.status).toBe(429);
+  expect(await rejected.json()).toEqual({
+    error: "Too many requests. Wait before requesting another code.",
+  });
+  expect(await countChallenges()).toBe(initialCount + 10);
+
+  expect((await start(email, "192.0.2.2")).status).toBe(202);
+  expect(await countChallenges()).toBe(initialCount + 11);
 });
 it("publishes OAuth/PKCE discovery and challenges unauthenticated MCP calls", async () => {
   const discovery = (await (

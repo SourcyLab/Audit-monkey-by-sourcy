@@ -139,33 +139,46 @@ async function app(req: Request, env: Bindings): Promise<Response> {
   if (path === "/api/auth/start" && req.method === "POST") {
     const input = validateRegistration(await data(req), TERMS_VERSION);
     input.email = input.email.toLowerCase();
+    const rateLimitError = {
+      error: "Too many requests. Wait before requesting another code.",
+    };
     const recent = await env.DB.prepare(
       "SELECT COUNT(*) AS n FROM challenges WHERE email=? AND created_at>?",
     )
       .bind(input.email, now() - 900)
       .first<{ n: number }>();
-    if ((recent?.n ?? 0) >= 3)
-      return json(
-        { error: "Too many requests. Wait before requesting another code." },
-        429,
-      );
+    if ((recent?.n ?? 0) >= 3) return json(rateLimitError, 429);
+    const ip = req.headers.get("CF-Connecting-IP") ?? "unknown";
+    const ipHash = await hash(env.AUTH_SECRET + "ip:" + ip);
     const id = crypto.randomUUID(),
       random = new Uint32Array(1);
     crypto.getRandomValues(random);
     const code = String(10000000 + (random[0] % 90000000));
     const codeHash = await hash(env.AUTH_SECRET + id + code);
-    await env.DB.prepare(
-      "INSERT INTO challenges(id,email,code_hash,registration,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+    const createdAt = now();
+    const challenge = await env.DB.prepare(
+      `INSERT INTO challenges(id,email,code_hash,registration,created_at,expires_at,ip_hash)
+       SELECT ?,?,?,?,?,?,?
+       WHERE (
+         SELECT COUNT(CASE WHEN created_at>? THEN 1 END)<10 AND COUNT(*)<30
+         FROM challenges WHERE ip_hash=? AND created_at>?
+       )
+       RETURNING id`,
     )
       .bind(
         id,
         input.email,
         codeHash,
         JSON.stringify(input),
-        now(),
-        now() + 600,
+        createdAt,
+        createdAt + 600,
+        ipHash,
+        createdAt - 900,
+        ipHash,
+        createdAt - 86400,
       )
-      .run();
+      .first();
+    if (!challenge) return json(rateLimitError, 429);
     if (!local(req, env)) {
       if (!env.RESEND_API_KEY || env.RESEND_API_KEY.startsWith("local-"))
         return json({ error: "Sign-in email service is not configured" }, 503);
